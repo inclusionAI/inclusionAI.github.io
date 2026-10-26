@@ -1,3 +1,29 @@
 [tools]
 gh = "latest"
 node = "22"
+
+# Set only inside this project; mise unsets it on leave.
+[env]
+IAI_WEBSITE_REAL_NPM = "1"
+
+# The user's fish config aliases npm to pnpm (after `mise activate`), while CI uses real npm.
+# A preexec handler re-checks before every command, so alias load order doesn't matter.
+[hooks.enter]
+shell = "fish"
+script = '''
+function __iai_website_npm_guard --on-event fish_preexec
+    if set -q IAI_WEBSITE_REAL_NPM
+        if not set -q __iai_website_npm_on
+            functions -q npm; and functions -c npm __iai_website_orig_npm
+            set -g __iai_website_npm_on 1
+        end
+        function npm --description 'real npm from mise (iai-website)'
+            command npm $argv
+        end
+    else if set -q __iai_website_npm_on
+        functions -e npm
+        functions -q __iai_website_orig_npm; and functions -c __iai_website_orig_npm npm; and functions -e __iai_website_orig_npm
+        set -e __iai_website_npm_on
+    end
+end
+'''
