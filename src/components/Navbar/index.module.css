@@ -64,6 +64,9 @@
 
 .navLink {
   position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-family: Montserrat-Medium, Arial, sans-serif;
   font-size: 18px;
   color: #323232;
@@ -72,6 +75,21 @@
   padding-bottom: 6px;
   transition: color 0.3s ease;
   line-height: 1.2;
+}
+
+.externalIcon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  opacity: 0.75;
+  transition:
+    transform 0.2s ease,
+    opacity 0.2s ease;
+}
+
+.navLink:hover .externalIcon {
+  opacity: 1;
+  transform: translate(1px, -1px);
 }
 
 .navLink::after {

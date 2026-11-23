@@ -1,9 +1,19 @@
-export const NAV_LINKS = [
+export interface NavLinkItem {
+  label: string;
+  to: string;
+  external?: boolean;
+}
+
+export const NAV_LINKS: NavLinkItem[] = [
   { label: "Landscape", to: "/landscape" },
   { label: "Model", to: "/model" },
   { label: "System", to: "/system" },
   { label: "Research", to: "/research" },
-  { label: "Insights", to: "/insight" },
+  {
+    label: "Insights",
+    to: "https://insights.inclusion-ai.org/",
+    external: true,
+  },
   { label: "Blog", to: "/blog" },
   // { label: "Publication", to: "/publication" },
   { label: "About", to: "/about" },

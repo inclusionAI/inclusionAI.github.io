@@ -60,15 +60,37 @@ const Navbar: React.FC = () => {
         <div
           className={`${styles.navLinks} ${isMenuOpen ? styles.navLinksOpen : ""}`}
         >
-          {NAV_LINKS.map((link) => (
-            <Link
-              key={link.to}
-              to={link.to}
-              className={`${styles.navLink} ${isActive(link.to) ? styles.active : ""}`}
-            >
-              {link.label}
-            </Link>
-          ))}
+          {NAV_LINKS.map((link) => {
+            const isExternal = link.external || /^https?:\/\//.test(link.to);
+            return (
+              <Link
+                key={link.to}
+                to={link.to}
+                {...(isExternal
+                  ? { target: "_blank", rel: "noopener noreferrer" }
+                  : {})}
+                className={`${styles.navLink} ${!isExternal && isActive(link.to) ? styles.active : ""}`}
+              >
+                {link.label}
+                {isExternal && (
+                  <svg
+                    className={styles.externalIcon}
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                    <polyline points="15 3 21 3 21 9" />
+                    <line x1="10" y1="14" x2="21" y2="3" />
+                  </svg>
+                )}
+              </Link>
+            );
+          })}
         </div>
 
         <div className={styles.iconLinksWrapper}>
