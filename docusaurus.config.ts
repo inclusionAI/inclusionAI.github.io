@@ -22,6 +22,15 @@ const config: Config = {
 
   onBrokenLinks: "warn",
 
+  // Since Docusaurus 3.10, `future.v4` turns off MDX v1 compat by default;
+  // existing posts still use HTML comments and `{#id}` heading IDs.
+  markdown: {
+    mdx1Compat: {
+      comments: true,
+      headingIds: true,
+    },
+  },
+
   i18n: {
     defaultLocale: "en",
     locales: ["en", "zh"],
