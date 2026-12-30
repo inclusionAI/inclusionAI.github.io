@@ -1,0 +1,23 @@
+blog/areal/index.mdx
+  s_7383c7672a3f9d::t_584acb0a4d130e 9,12
+blog/ming-lite-uni/index.mdx
+  s_7383c7672a3f9d::t_56832b895d404e 11,13
+i18n/zh/docusaurus-plugin-content-blog/ming-lite-uni/index.mdx
+  s_7383c7672a3f9d::t_03bcc73a6aac00 9,11
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "67004a8d8a7b2f392d8f60e109c19532c5de5cc6",
+  "prompts": {},
+  "sessions": {
+    "s_7383c7672a3f9d": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "4e6d7f60-fa52-4793-92a8-bd05f5edc38b",
+        "model": "unknown"
+      },
+      "human_author": "mingcheng <mingcheng@apache.org>"
+    }
+  }
+}
