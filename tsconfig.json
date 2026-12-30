@@ -3,6 +3,8 @@
   "extends": "@docusaurus/tsconfig",
   "compilerOptions": {
     "baseUrl": ".",
+    "ignoreDeprecations": "6.0",
+    "strict": false, // TS 6 defaults to strict; keep the previous non-strict checks
     "jsx": "react-jsx", // 👈 必须是 react-jsx，不是 react
     "jsxImportSource": "react"
   },
