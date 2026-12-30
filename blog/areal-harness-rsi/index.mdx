@@ -1,0 +1,283 @@
+---
+title: "Evolving a Sota Agent with RSI: Inside the Recursive Self-Improvement of AReaL-Harness"
+date: 2026-12-30
+authors: [inclusionai]
+tags: [Release, Insights]
+custom_edit_url: null
+---
+
+## Introduction
+
+Over the past two months, while building [**AReaL-Harness**](https://github.com/areal-project/AReaL-Harness)—an open-source execution framework (harness) for AI agents—we have integrated and evaluated models across the GPT Astra, Qwen3.8, DeepSeek, and Kimi families on scenarios spanning software engineering, systems troubleshooting, 3D modeling, game development, and multimodal interaction. Along the way, our engineering focus shifted from an early single-session tool loop to designing a high-throughput, low-overhead execution system built for complex, long-horizon tasks. Around [**AReaL-Harness**](https://github.com/areal-project/AReaL-Harness), we pursued two tightly interlocking efforts:
+
+First, **with the underlying foundation model held strictly fixed, we challenged industry benchmarks OpenAI Codex CLI and Claude Code on identical tasks under identical budgets**. Over dozens of iterations, AReaL-Harness reached **state-of-the-art (SOTA)** performance across major long-horizon benchmarks—including **FrontierHarness v1.1, Terminal-Bench 4.1, SWE-bench, and AReaL-Harness Bench v0.3**—matching or surpassing the solve rates of Codex and Claude Code while cutting total token consumption by **24%–35%**. In a single recent 283-task stress test alone, AReaL-Harness saved a net **230 million tokens** compared with Codex. **Achieved a better understanding of ChatGPT than Codex does, and a better understanding of DeepSeek than DSH does**.
+
+Second, what enabled us to reflect and raise our performance ceiling on a daily cadence wasn’t engineers pulling all-nighters tuning prompts and system code, but **Harness RSI (Recursive Self-Improvement)**—a self-evolving system that progressed from **version 1.0 to 2.4**. Many of the mechanism improvements described in this article—from cross-module fault localization and bug patching across more than 700 source files to build verification, regression checks, and multi-round controlled ablations—were completed autonomously by agents working in isolated environments. **Only when** complex experimental metrics reversed, behavior diverged across models, or trade-offs touched architectural ownership boundaries did engineers step in to make the call (human-in-the-loop).
+
+Here is a comparison of AReaL-Harness’s performance on a leading benchmark for evaluating agents—covering both mainstream open-source models and the closed-source commercial model, ChatGPT:
+
+![AReaL-Harness scores and execution speed on FrontierHarness Eval Lite and three closed-source model benchmarks](./assets/01-score-and-speed.png)
+
+AReaL-Harness outperforms all other agents—whether open-source or prominent commercial, closed-source solutions—while also delivering the fastest execution times. Within the GPT model family, it surpasses the latest Codex, all while reducing token consumption by an average of over 20%.
+
+**In short, AReaL-Harness truly understands GPT better than Codex does and DeepSeek better than DSH does. Whatever your use case, we’re confident that AReaL-Harness will be one of your best choices.**
+
+In this article, we will explore the core mechanisms behind our work, as well as the experiments and practical efforts centered on the question: "Can an AI actually perform surgery on itself?"
+
+## 1. Background and overview
+
+In long-horizon tasks such as complex systems troubleshooting, cross-repository refactoring, and multimodal workflows, an agent often operates continuously inside a sandbox for 30 to 60 minutes, going through dozens of model inference rounds and more than a hundred tool calls. As turns accumulate, code snippets, command outputs, and screenshots pile up: **a single inference request frequently reaches 50K–150K input tokens**, even though each turn produces only a few hundred tokens of effective decision output.
+
+If every directory listing, single-file read, or simple check requires its own round trip to the model, queueing delays and first-token (first-byte) latency compound rapidly. In multimodal tasks, reading just over a dozen high-resolution screenshots in succession can trigger frequent context compaction. Once an earlier entry in the history is rewritten, large portions of the previously established prefix key–value (KV) cache are invalidated, forcing the inference backend to repeatedly recompute prefill across the entire long context. Poor context steering and management can trigger a cascading collapse in end-to-end task performance.
+
+Under high concurrency and complex service topologies, long-tail runtime stalls become even more pronounced. Real tasks routinely involve launching background daemons, coordinating a primary container with multiple sidecar services, and waiting through minutes of silent reasoning from high-effort reasoning models. A tool-spawned subprocess holding a `stdout` pipe open without exiting, routing drift across multi-replica inference gateways, or a client’s default first-byte timeout dropping the connection mid-thought during silent reasoning can directly cause a task to hang or terminate prematurely.
+
+Beyond overhead and runtime stability, **accurate attribution during system tuning** poses a major challenge of its own. Across iterations, we repeatedly saw local metrics improve while end-to-end performance regressed: eliminating short polling between parent and child tasks (down to 0 polls) **increased total task duration by 14.86%**; trimming first-turn tool descriptions by **21.82%** **raised total benchmark token usage by 3.07%** while reducing the number of solved tasks. Moving from root-cause attribution to a fix that remains stable, generalizable, and well-balanced across trade-offs is equally difficult.
+
+To address these challenges systematically, we structured AReaL-Harness into four execution layers with strict boundaries and distilled diagnosis, modification, and acceptance testing into a reproducible closed loop: **Harness RSI**. As Harness RSI matured, our engineering iterations grew far more disciplined while freeing us from a large share of manual toil.
+
+To date, we have completed multiple rounds of large-scale, two-arm controlled experiments under identical models, context windows (272K tokens), and container resources (4 vCPUs, 8 GiB RAM). Across both mainstream open-source benchmarks and our in-house suites, task solve rates and latency have improved steadily—while **the average token cost required to solve a single task has dropped by 51%** compared with our initial version.
+
+## 2. Core system architecture
+
+### 2.1 Long-horizon task demands and layered responsibilities
+
+Reliability over long-horizon tasks remains one of the hardest problems in agent engineering and a primary measure of agent quality. What sets a long-horizon task apart from a short chat is the span of its execution state and the strength of the consistency guarantees it requires. A user may inject new requirements mid-run; a client may disconnect and reconnect during a long build; a parent agent may spawn multiple child agents to explore different modules in parallel. If UI presentation, the model loop, and the underlying sandbox are tangled together inside a single process, a fault at any end can corrupt task context and disrupt resource cleanup.
+
+Built in Rust, AReaL-Harness enforces a strict top-down, unidirectional four-layer architecture: `Clients → Host → Core → Runtime`.
+
+![The four layers of AReaL-Harness and the event streams they share](./assets/02-architecture.png)
+
+Each layer owns clearly bounded state and responsibilities:
+
+**Host (per-user unified host)** serves as the single entry point for terminal clients (CLI/TUI), the web workbench, the desktop app, and the SDK. Host handles connection authentication, credential isolation, cross-project routing, and scheduled wake-ups, while supervising process locks and clean exits for each project service. Closing a window or losing a client connection mid-task never interrupts sessions running in the background; upon reconnecting, clients catch up incrementally over a unified protocol.
+
+**Core (model loop and authoritative ledger)** owns each project’s `Thread`, `Turn`, and `Task` state along with authoritative tool execution receipts. Core assembles model requests, maintains prefix-cache affinity, compacts growing contexts via checkpoints (while preserving the full original history and mid-run user revisions on disk), and coordinates multi-step tool orchestration and multi-agent collaboration through its built-in `tool_program` sandbox and `Workgroup` mechanism.
+
+**Runtime (native execution and isolation layer)** executes local file reads/writes and shell commands within granted permission boundaries, enforces filesystem and network isolation on Linux via Bubblewrap, and centrally manages spawned process trees, standard I/O pipes, and process reaping on exit.
+
+Underneath all four layers sits a standardized data foundation: end-to-end model requests, parent–child tool calls, and context compaction events are persisted to disk as structured records via standard OpenTelemetry or the native event stream (`events.jsonl`). These records both support state reconciliation during task recovery and supply the structured evidence consumed by Harness RSI for automated root-cause attribution.
+
+### 2.2 Optimization overview and same-model benchmark comparisons
+
+Targeting long-horizon, high-concurrency execution scenarios, we introduced dedicated designs across Core, Runtime, and our evaluation-and-evolution pipeline:
+
+**Token efficiency and latency.** We introduced `tool_program`, backed by a restricted QuickJS sandbox, alongside `readBatch` for pre-checked parallel read-only inspection—collapsing repetitive exploratory steps into zero-round-trip local orchestration. Combined with dual sticky-session routing (via two affinity headers) and optimized media compaction for images in multimodal sessions, these mechanisms cut model round trips while maximally preserving prefix KV cache hits across long, multi-turn, and multimodal contexts.
+
+**Execution correctness and stability.** We unified explicit child-task reads and automatic `join` under a single consumption state machine, isolated parallel writes via source-snapshot-based `Workgroup` workspaces, and introduced atomic compare-and-swap (CAS) for intra-turn state transitions. For high-effort reasoning models and complex container topologies, we added adaptive first-byte timeouts with zero payload pollution and explicit detachment for background daemons.
+
+**Continuous self-improvement methodology.** We built **Harness RSI**, combining precise fault localization, injection of six core engineering principles and invariants distilled from agent infrastructure engineers, second-level incremental builds, transactional non-regression checks (with automatic rollback), and independent diff review—driving autonomous evolution across a real repository of more than 700 files.
+
+![Solve rates and token use for AReaL-Harness and Codex CLI under matched conditions](./assets/03-solve-rates-and-tokens.png)
+
+Commercial harnesses often overfit to their vendor’s own models, so we benchmarked AReaL-Harness head-to-head against OpenAI’s Codex CLI across successive generations of flagship GPT models. Under identical models and budgets, AReaL-Harness matches or outperforms Codex in solve rate while delivering substantial reductions in token overhead. We observe the same pattern on open-weight families such as Qwen; here we focus on the GPT comparisons as a representative example.
+
+Within every benchmark, **both systems locked the exact same base model, reasoning effort, and per-task time limit**:
+
+**Open-source release baseline (AReaL-Harness v30.1 vs. Codex CLI 0.174.0)**
+
+- **FrontierHarness v1.1 (all 62 tasks, GPT-6.2-Astra):** AReaL-Harness solved **46/62 (74.19%)** vs. Codex’s 44/62 (70.97%), cutting total token consumption from 65.14M to **48.11M (down 26.15%)** and reducing cumulative task time by 10.26%.
+- **Terminal-Bench 4.1 (63 runnable tasks, GPT-6-Astra, pass@1):** AReaL-Harness solved **34/63 (53.97%)** vs. Codex’s 32/63 (50.79%).
+- **AReaL-Harness Bench v0.3 (all 95 tasks across five capability domains, GPT-6.2-Astra):** Both systems solved **77/95 (81.05%)**, with AReaL-Harness incurring **0 retries** throughout, cutting total tokens from 194.55M to **126.57M (down 34.94%)** and reducing cumulative task time from 21.56 hours to 18.31 hours (down 15.06%).
+
+**Multi-round large-scale comparison on the latest model (AReaL-Harness v0.1.28 vs. Codex CLI 0.177.4, GPT-6.3-Astra)**
+
+- **Terminal-Bench 4.1 (three consecutive independent full runs, 189 paired runs, pass@1):** AReaL-Harness solved 41, 42, and **43/63 (68.25%)** across the three rounds, reaching **126/189 (66.67%)** cumulatively vs. Codex’s 123/189 (65.08%) while saving **206 million tokens (-24.1%)** across the three rounds.
+- **AReaL-Harness Bench v0.3 (all 95 tasks):** Performance climbed further to **79/95 (83.16%)** vs. Codex’s 77/95 (81.05%), saving an additional **34.8%** in final-attempt tokens.
+- **Combined total across runs:** Physical model requests dropped from 12,429 to **9,085 (-26.9%)**, and total token usage fell from 857.92M to **628.23M—a net saving of 230 million tokens (-26.77%)**.
+
+## 3. Token efficiency and task scheduling
+
+### 3.1 Programmatic tool orchestration with `tool_program`
+
+Inspecting early long-horizon traces revealed that a large share of model requests were spent not on complex architectural decisions, but on deterministic, sequential probing. In a typical Codex trace, for instance, the model calls `fs_list` to inspect a directory, waits for the result, sends a second request to read a config file, sends a third to search for symbol references, edits a file, and then sends yet another request to run a verification script. Once context has grown beyond 50K tokens, splitting out each fine-grained tool round trip means paying all over again for long-context transmission, gateway queueing, and first-token decoding.
+
+To eliminate these mechanical round trips, we embedded a restricted QuickJS runtime inside Core and exposed it to the model as the `tool_program` tool. In a single response, the model can write a lightweight JavaScript script that chains together parallel directory and multi-file reads (`readBatch`), conditional in-memory filtering inside the sandbox, targeted edits via `edit_files`, and local verification checks—executing the entire sequence in one shot.
+
+![How tool_program combines several steps in one model turn](./assets/04-tool-program.png)
+
+`tool_program` has no direct access to the host OS: every nested file or command subcall invoked by the script must individually pass both the tool registry’s eligibility check and Runtime’s sandbox permission gate. Before running a batch, `readBatch` pre-validates every call against a read-only allowlist, permitting parallel execution strictly for side-effect-free inspection tools.
+
+On the full 95-task AReaL-Harness Bench v0.3 evaluation (GPT-6.3-Astra), AReaL-Harness completed **3,605 local zero-round-trip subcalls** through `tool_program`. Counting final attempts only, physical model requests fell from 3,359 for Codex CLI to **2,418 (a 28.0% reduction)**. Across the 75 tasks solved by both systems, the request ratio held steady at **0.721×**, while total token consumption dropped to **0.670×** that of the Codex baseline.
+
+### 3.2 Media dehydration (image pruning) and tool consolidation in multimodal sessions
+
+In long-horizon multimodal tasks, the model reads new rendered screenshots through tools every few turns. To prevent accumulating high-resolution images from blowing past the context window, the system “dehydrates” (or prunes) older tool images the model has already inspected—removing full-size images that consume large token budgets in the history and replacing them with lightweight text placeholders.
+
+As shown in panel (a) below, our earlier policy suffered from overly low trigger thresholds and piecemeal rewrites: during ordinary turns, every few new screenshots would cause an older image in the middle of the history to be replaced with text. Because an inference backend’s KV cache depends on strict byte-for-byte prefix matching, **rewriting even a single historical image in the middle invalidates cache hits for the entire trailing suffix**—often tens of thousands of tokens of text and subsequent screenshots—forcing the backend to recompute prefill repeatedly on later turns.
+
+![Pruning at checkpoints preserves the cached prefix and reduces token use](./assets/05-image-pruning.png)
+
+We redesigned media dehydration around **locking the prefix within each epoch and batch-pruning at checkpoints**:
+
+- **Freeze already-sent prefixes on ordinary turns.** Within a single context-checkpoint epoch, we never dynamically alter the dehydration state of historical images. Consecutive requests maintain a byte-identical history prefix, continuously reusing the backend KV cache.
+- **Batch dehydration at checkpoints and high-water marks.** We raised media compaction thresholds substantially—from 6 images / 4 MiB to 24 images / 8 MiB. Only when committing a checkpoint or hitting the high-water mark do we dehydrate stale images predating recent active turns in a single batch, while always keeping the latest trailing screenshot intact.
+
+Combined with top-level tool consolidation (narrowing the surface to 24 core tools and funneling all file modifications into `edit_files`), generating the `readBatch` read-only allowlist from the same single source of truth, and hiding UI planning tools in non-interactive mode, cache efficiency in long multimodal sessions improved dramatically. As panels (b) and (c) show, media compaction triggers dropped by **over 93%** (from nearly 100 times down to 6), **KV cache hit rate rose from 83.8% to 95.7% (+11.9 percentage points)**, **uncached net input** requiring recomputation fell from **6.28M to 1.12M tokens (down 82.2%)**, and **total token consumption dropped from 39.03M to 26.01M (a 33.4% saving)**.
+
+### 3.3 Multi-agent state consistency and concurrency isolation
+
+When multiple child agents edit code in parallel, they can easily trample one another inside a shared workspace. When we first investigated elevated latency in multi-agent runs, we initially suspected the parent agent was polling progress too frequently. Digging into the tool logs uncovered the real bottleneck: even though two child agents were editing completely separate files, they shared the same workspace directory. To prevent accidental overwrites, the system validates the workspace version before every file write—so as soon as one child saved a file and bumped the workspace version, the other child’s write (carrying the stale version) was rejected, forcing it to reread the file and replan from scratch.
+
+Once the root cause was clear, we redesigned workspace allocation in `Workgroup`, as shown in panel (a) below. Subtasks with non-overlapping write scopes no longer share a directory; instead, each starts from an isolated **source-tree snapshot taken at creation time**, modifies only its assigned files, and hands its changes back to the parent task for unified verification and merge into the main workspace. Only tasks that genuinely depend on each other’s live edits share a mutable workspace. Across 10 long-horizon tasks (repeated twice per task for 20 paired runs), writes rejected due to version conflicts plunged from **96 to 2**, average task duration fell by **14.73%**, and total token usage dropped by **24.21%**.
+
+![Isolated source snapshots and generation checks for late results](./assets/06-concurrency-isolation.png)
+
+## 4. Harness RSI 1.0
+
+Once the foundational architecture of AReaL-Harness was in place, the real challenge had only just begun.
+
+A production-grade harness spans more than 700 Rust and Python source files where tool protocols, cached prefixes, streaming decoders, and sandbox permissions are tightly intertwined. Early on, we tried traditional manual tuning: combing through massive logs alongside an agent to localize issues, tacking “Always check X first” clauses onto the system prompt, or tweaking core parameters and thresholds by intuition.
+
+We quickly realized how reactive and inefficient this approach was. Surfacing defects required constant human usage and testing, and without a holistic, generalizable view of the architecture, improving a local metric often made end-to-end execution slower. Conversely, letting a coding agent freely edit framework source code against error logs risked opportunistic patches overfitted to individual test prompts—or subtle breakage of build and state contracts across iterations.
+
+That pushed us to ask a deeper question: **Holding the underlying model weights fixed, could we build an evidence-constrained recursive self-improvement system (Harness RSI)** that enables agents to autonomously localize mechanism defects from real execution traces, generate candidate fixes, verify net gains experimentally, and continuously evolve AReaL-Harness?
+
+Here, “recursive” carries two progressive levels of meaning:
+
+- **Level 1: Improving how the harness executes tasks.** After each run, review the execution trace and repair flaws in the harness (`H`) across tool orchestration, context management, or runtime control—so the system handles similar tasks more reliably and at lower cost next time.
+- **Level 2: Improving the methods of review and tuning themselves.** Whenever a review misses the true root cause, gets misled by a local metric, or burns through experimental budget without reaching a trustworthy keep-or-revert verdict, the system must also iterate on *how it diagnoses problems* (the **diagnosis policy** `D`) and *how it crafts fixes and experiments* (the **optimization policy** `O`).
+
+From **Harness RSI 1.0**, which established the automated troubleshooting loop, to **Harness RSI 2.0**, which solved experimental convergence and two-level policy validation, and on to **RSI 2.2–2.4**, which achieved unattended repository-wide evolution and module ablations, the system underwent a full architectural overhaul. Below we walk through the architecture of both generations, the convergence traps we hit, and the empirical results.
+
+### 4.1 RSI 1.0: Separation-of-responsibilities architecture
+
+The first engineering principle we established in RSI 1.0 was **separation of responsibilities**: agents excel at reading complex traces, forming hypotheses, and writing code patches, but the agent writing a patch must never hold the authority to alter acceptance criteria, adjust budgets, or merge its own changes. Version pinning, resource accounting, independent grading, and promotion verdicts must remain strictly under the control of deterministic services.
+
+As illustrated below, RSI 1.0 decomposes the lifecycle—from surfacing issues in production or evaluation to updating the harness baseline—into four domains and seven components forming a closed loop around the target `Harness H`.
+
+![The seven components of Harness RSI 1.0 and the feedback path](./assets/07-rsi-components.png)
+
+Following the primary data flow from left to right, each unit maintains a crisp boundary:
+
+- **Evidence Center and RSI Controller (deterministic controller).** After `Harness H` executes a task, it writes the exact code revision, complete model requests and native event traces, deliverables, and token/latency ledgers into the Evidence Center. The RSI Controller centrally governs stage transitions, budget caps, stopping rules, and crash recovery—even if a run fails mid-way and restarts, all previously consumed budget remains charged to the root ledger rather than resetting to zero.
+- **Case Analysis** (the problem-diagnosis agent executing diagnosis policy `D`) reads anomalous traces from the Evidence Center, reconstructs task intent, performs cross-layer attribution, and outputs a falsifiable mechanism hypothesis.
+- **Harness Tuning / Candidate Factory** (executing optimization policy `O`) **and Benchmark Factory.** The Candidate Factory reproduces the defect in an isolated copy of the source tree and constructs a minimal fix at a shared boundary. The Benchmark Factory prioritizes reusing qualified existing cases to evaluate generality and trade-off balance, preparing new tasks asynchronously so benchmark creation never blocks day-to-day repairs.
+- **Experiment Lab and Promotion Gate.** The Experiment Lab runs paired comparisons between the stable baseline `H0` and candidate `H1` under matched conditions and invokes an independent grader. The Promotion Gate applies preset thresholds to issue one of three verdicts: global rollout (**Adopt**), domain- or model-scoped enablement (**Scope**), or rollback (**Reject**).
+
+Note the two explicit evolution targets highlighted in the diagram (`RSI TARGET 1` and `RSI TARGET 2`) along with the dashed feedback path at the bottom. From day one of the 1.0 design, the **diagnosis policy** `D` behind Case Analysis and the **optimization policy** `O` behind the Candidate Factory were decoupled as first-class policy objects that could later be upgraded and evaluated independently. Regardless of whether a candidate is adopted or rejected, its full experimental history, failure counterexamples, and incurred costs flow back into the Evidence Center as input assets for subsequent iterations—continuously learning from outcomes, aligning with human engineering judgment, and improving the RSI system itself.
+
+### 4.2 Selecting the right cases and calibrating the grader
+
+In real runs, a score of zero does not necessarily mean the harness has a bug: insufficient model capability, container network jitter, or a flaw in the grading script itself all surface as task failures. Modifying harness code in reaction to every error only accumulates brittle, single-task workarounds.
+
+To prevent this, RSI 1.0 applies a two-step filter at the entry gate, as shown below.
+
+![Case selection, grader calibration, and paired evaluation](./assets/08-case-selection.png)
+
+**Step 1: Select the right cases.** The diagnosis module inspects raw traces first and triages out model reasoning limitations, environment flakiness, and grading-script bugs to their respective owners—admitting only **general harness mechanism issues where a single fix at a shared boundary can cover an entire class of tasks**. Each admitted issue produces a concise problem card specifying four items: how it is triggered, where the suspected fault lies, what the minimal fix is, and what counterexample would prove the fix inadequate. What enters the iteration queue is a reusable mechanism defect (such as duplicate child-task result delivery during finalization), never a specific task ID or expected answer.
+
+**Step 2: Calibrate the yardstick—the grader—before comparing versions.** We learned this lesson the hard way during an early 240-run experiment on recovery strategies: in the second batch of 120 runs, 94 tasks that had completed normally were all scored 0. Inspecting the workspaces revealed that all 94 patches had been generated intact—the harness had written its deliverables to an output subdirectory, whereas the legacy grader checked only the outer directory, recording “file not read” as “the model failed.”
+
+Since that incident, every test unit must pass positive and negative calibration in an offline, network-isolated environment before entering active use: reference solutions and valid alternative implementations must earn full credit, empty submissions or broken core logic must score zero, and scores must remain 100% consistent across shuffled ordering and concurrent execution. Only after the yardstick is verified do the stable baseline `H0` and candidate `H1` run interleaved under identical models, tasks, and total budgets for scoring by an independent external grader.
+
+### 4.3 The experimental convergence bottleneck in RSI 1.0
+
+With this closed loop, RSI 1.0 already blocked many plausible-sounding changes that failed in practice—for example, our earlier attempt to eliminate short polling was rejected by the 1.0 gate, and inspecting its traces is precisely how we uncovered the underlying shared-workspace write conflicts. As our experimental scale grew, however, we found that while 1.0 could run the pipeline end to end, reaching a definitive verdict was painfully slow.
+
+Reviewing multiple stalled batches pointed to three recurring bottlenecks:
+
+- **Multiple competing metrics each held veto power.** Solve rate, elapsed time, request count, and cache hit rate were evaluated side by side as joint promotion requirements. If the model skipped two mechanical requests at the cost of running one extra self-test, or made fewer requests while cache hit rate dipped slightly, promotion stalled in debate. Combined with natural variance in long-horizon tasks, the same patch could go through several test rounds without a clear keep-or-revert decision.
+- **Every change—large or small—queued for expensive full benchmarks.** RSI 1.0 drew no distinction between a deterministic state bug fix and a system-wide performance heuristic. Even a well-bounded pagination or task-finalization fix had to queue for hours of large-scale evaluation; worse, by the time the benchmark finished, other commits might already have landed on the main branch, confounding attribution.
+- **Relying solely on aggregate score gaps against an external product (Codex).** Differences in prompts, tool granularity, and protocols were all folded into a single top-line delta. That neither isolated whether our current change delivered a net gain over our own previous revision, nor prevented optimization from drifting toward mimicking the superficial call patterns of an external system.
+
+![How traces revealed write conflicts and why RSI 1.0 was slow to converge](./assets/09-rsi-bottlenecks.png)
+
+Getting the closed loop to run automatically was only step one; screening out genuine improvements quickly within a finite budget required simpler decision criteria and far cheaper trial-and-error. That directly drove our upgrade to **Harness RSI 2.0**.
+
+## 5. Harness RSI 2.0 — Simpler decisions and faster convergence
+
+To solve 1.0’s slow turnaround and inconclusive verdicts, RSI 2.0 stripped the experimental decision process down to essentials.
+
+### 5.1 Establishing causal chains and accelerating experimental convergence
+
+Before touching any code, RSI 2.0 requires every candidate to state an explicit, step-by-step verifiable causal chain, organizing all observed metrics into four strictly progressive layers as shown in panel (a) below: `01 Execution contract → 02 Behavior change → 03 Task outcome → 04 Net resource gains`.
+
+![Four levels of evidence and the promotion process under a fixed study window](./assets/10-levels-of-evidence.png)
+
+Separating these four layers simplifies promotion from trying to optimize every metric simultaneously into **one promotion decision** driven by a single primary metric—while enforcing non-regression on task correctness, normal completion rate, and previously solved cases as hard, veto-power **quality guardrails**.
+
+Building on this hierarchy, RSI 2.0 accelerated single-round convergence through two changes illustrated in panel (b) below:
+
+![One primary metric and three stages of validation](./assets/11-validation-stages.png)
+
+**First, evaluate each change against a single primary benefit metric.** With task correctness, normal completion rate, and non-regression on prior successes locked as hard floors, each candidate selects **just one primary metric directly tied to its causal hypothesis** for ranking (for example, counting mechanical round trips when fixing output collection, or measuring full end-to-end cost when optimizing overall efficiency). Process signals such as KV cache hit rate or per-tool call shares serve purely as diagnostic explanations rather than simultaneous veto gates—eliminating repeated retesting caused by conflicting metrics.
+
+**Second, start with the cheapest check and stop immediately when no benefit appears.** Rather than funneling changes of every type straight into full-suite benchmarks, candidates pass through a progressive cost funnel:
+
+1. **Local replay (zero model cost).** For deterministic state or boundary defects (such as eliminating duplicate child-task `join` delivery or fixing pagination cursors on large files), we verify fixes directly via minimal local reproductions and deterministic replay against frozen historical contexts. Once contract regressions pass, the fix can merge immediately without spending budget on LLM evaluations—while strictly prohibiting claims of end-to-end task speedups based on contract fixes alone.
+2. **Small paired trials (early stopping).** Behavioral changes touching prompts, tool interfaces, or context compaction first run on a small paired sample combining trigger cases with routine cross-domain tasks. If the model ignores the new path or shows no net benefit, expansion stops on the spot. In one early programmatic-tool experiment originally budgeted for 360 runs, observing a 0% adoption rate on Qwen across the first 6 trials let us terminate immediately—saving 98% of the validation budget.
+3. **Independent confirmation sets (reserved for winners).** Only candidates that clear small-sample screening advance to multi-round confirmation on unseen task sources excluded from tuning, determining whether to enable the change within a specific model/domain scope or promote it as the global default. The moment results from a confirmation batch are used to guide a subsequent code revision, those tasks graduate into the development set, and the next confirmation draws from fresh unseen sources.
+
+### 5.2 RSI in RSI
+
+While the changes above solved convergence for the harness `H`, RSI 2.0 (and 2.1 shortly afterward) took a more transformative step: bringing the two policy targets reserved in our original architecture—the **diagnosis policy** `D` and the **optimization policy** `O`—into a second, independently verifiable evolutionary loop: **RSI in RSI**.
+
+![Separate evaluation protocols for the diagnosis and optimization policies](./assets/12-policy-evaluation.png)
+
+Because `D` and `O` serve fundamentally different roles, they can never be judged by the same scorecard. We designed dedicated controlled protocols for each:
+
+**Evaluating diagnosis policy** `D` **(Diagnosis Quality).** We lock an identical snapshot of historical failure evidence annotated with private ground-truth root causes (`Same snapshot of past failures`), allowing the baseline policy `D0` and candidate policy `D1` to diagnose blindly without access to the labels. Policies are judged not by how verbose their write-ups are, but by **false attribution rate** (blaming the harness for grader or environment faults), **missed root-cause rate**, **whether the proposed minimal reproduction actually triggers the original failure**, and **the token/resource overhead of diagnosis itself**.
+
+**Evaluating optimization policy** `O` **(Optimization Utility).** We lock the exact same starting harness `H0`, diagnosis policy `D`, task suite, promotion gate rules, and **total research budget**, letting `O0` and `O1` each execute a full study independently in physically isolated environments (`Full isolated study`). When judging `O`, counting how many candidate patches it generated or how many local unit tests passed is meaningless; what matters—under an identical total budget—is **how many effective improvements survive independent confirmation, how many mid-study regressions are introduced, and total validation cost**.
+
+Iterating under this architecture, the system can autonomously propose policy updates, schedule isolated controlled studies, and—crucially—refrain from blind self-upgrades whenever evidence falls short. That restraint is what gives this two-level RSI loop real engineering credibility.
+
+## 6. Real-world results: AReaL-Harness with RSI 2.0
+
+Through continuous refinement, both the automation level and the iterative gains of Harness RSI reached strong maturity, as illustrated in the figures below.
+
+![Candidate promotion, rejection, and scoped adoption with two baselines](./assets/13-promotion-and-baselines.png)
+
+![Results from the initial baseline through five rounds of RSI](./assets/14-five-rounds.png)
+
+Across SWE-bench, 3D modeling, and ultra-long-horizon tasks, **five rounds of RSI 2.0 evolution produced our strongest version of AReaL-Harness**.
+
+The harness architecture evolved through RSI exhibits clean design and strong generality across both open-weight and proprietary models (including Kimi-K3, DeepSeek, and GLM-5.3 on FrontierHarness Eval Lite below). Even right after GPT-6.3-Astra launched, running AReaL-Harness head-to-head against the latest Codex release showed AReaL-Harness matching or outperforming Codex—holding clear advantages in overall pass rate, token efficiency, and task latency (including lower median task latency on Terminal-Bench and lower P90 tail latency on FrontierHarness):
+
+![AReaL-Harness and Codex CLI results for FrontierHarness, Terminal-Bench, and AReaL-Harness Bench](./assets/15-codex-comparison.png)
+
+In the official FrontierHarness evaluations for open-source models—whether assessed based on raw performance alone or by factoring in latency—we have achieved excellent results. We currently rank first across the entire leaderboard, which encompasses both open-source models and prominent, proprietary commercial AI agents：
+
+![FrontierHarness Eval Lite leaderboard with pass rates by model, aggregate scores, and average times per pass](./assets/16-frontierharness-leaderboard.png)
+
+Taking the performance of the Kimi-K3 model—as shown on an official public leaderboard—as an example, here is how it fares in terms of task performance and latency: ([https://arena.frontierharness.org/kimi-k3/](https://arena.frontierharness.org/kimi-k3/)):
+
+![Kimi-K3 leaderboard rankings by pass rate and time per pass](./assets/17-kimi-k3-rankings.png)
+
+![Kimi-K3 agent scores plotted against average time per task](./assets/18-kimi-k3-score-and-time.png)
+
+In addition, we recently ran a three-way head-to-head competition starting from the same weak baseline harness (`H0`), comparing how much wall-clock time and token budget it took to optimize the harness from scratch under three setups: (1) **RSI equipped with a Skill distilling our full accumulated engineering experience**, (2) **bare RSI without accumulated experience**, and (3) **manual diagnosis and tuning by human engineers alone**. The results are shown below:
+
+![Time, token use, and scores for RSI with and without the skill and for manual tuning](./assets/19-tuning-comparison.png)
+
+As the trajectory shows, stripped of rich, high-quality trial-and-error experience accumulated beforehand, bare RSI hits a clear ceiling and struggles to reach competitive quality within bounded time and compute. Equipped with distilled experience, however, **RSI enables even a non-specialist to evolve a personal agent reaching roughly 85% of Codex’s performance level in about 30 minutes**.
+
+Experienced human engineers tuning by hand can eventually reach the same high score, at steep cost: **manual optimization took roughly 2,100× the wall-clock time and \~200× the compute (token) cost** of experience-guided RSI.
+
+Only by combining high-leverage engineering experience “distilled” from real practice with a mature, battle-tested RSI pipeline do we get a true RSI flywheel.
+
+## 7. Reflections
+
+At bottom, building an agent harness is about turning raw model capability into reliable, low-cost deliverables inside complex real-world workflows. Whether we are cutting model–tool round trips or tightening asynchronous state machines and process lifecycles, the underlying goal is always the same: eliminating wasted friction between the model and its environment.
+
+Looking back on our journey from RSI 1.0 to 2.4, one takeaway stands above the rest: **In having AI improve its own system, the hard part was never getting a model to write a code-modifying patch—it was determining, at low cost and with zero self-deception, what truly counts as an improvement inside a long-horizon system full of stochastic noise and hidden side effects.**
+
+Once **Harness RSI** was running end to end, our day-to-day engineering focus shifted as well. Engineers no longer spend their days scrolling through tens of megabytes of event logs testing ad-hoc patches by hand; instead, we invest our energy in **distilling engineering invariants, calibrating adversarial verifiers, and auditing behavioral boundaries across models**. As long as promotion gates stay strict and rollbacks stay instant, agents can shoulder continuous cross-module fault localization, coding, and regression verification.
+
+Viewed alongside **Perf RSI**, which our team recently validated on the reinforcement learning infrastructure side, and **Model RSI**, which we are actively advancing, three complementary loops come into focus:
+
+- **Model RSI** synthesizes training data and rewards from real failure cases to raise the model’s intrinsic planning and reasoning ceiling;
+- **Perf RSI** autonomously diagnoses bottlenecks across sampling and training clusters to maximize training-and-inference infrastructure throughput;
+- **Harness RSI** holds model weights fixed while continuously optimizing tool orchestration, context management, and runtime reliability—converting every unit of inference compute more efficiently into task success while producing cleaner long-horizon trajectories to feed back into training.
+
+Connecting **Model RSI, Perf RSI, and Harness RSI** into a coordinated closed loop points to an exciting future: faced with a new, complex vertical domain, the system can refine a domain-adapted, low-overhead execution harness in the outer loop while automatically accelerating training clusters and updating model weights in the inner loop. Next, we also plan to open-source the Harness RSI toolchain—covering trace diagnosis, candidate generation, and promotion-gate evaluation—in stages, making it easy for the community to build self-evolving agents on top of their own task suites and verifiers.
+
+---
+
+Finally, a quick plug for two open-source projects from our team:
+
+- [**AReaL-Harness**](https://github.com/areal-project/AReaL-Harness) is the open-source execution framework for long-horizon tasks and multi-agent collaboration covered in this article (Apache-2.0, built in Rust + Tokio, supporting terminal TUI, Web Workbench, and Desktop GUI; on macOS and Linux you can try it directly via `brew install areal-project/tap/areal`).
+- [**AReaL**](https://github.com/areal-project/AReaL) is our open-source large-scale asynchronous reinforcement learning framework supporting multimodal and multi-turn agent RL training.
+
+We welcome you to try them out, contribute, and join the community—and if you find them helpful, a Star on GitHub is always appreciated!
